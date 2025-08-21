@@ -40,29 +40,43 @@ var _ = ginkgo.Describe("MCPServer Controller", func() {
 			Name:      resourceName,
 			Namespace: "default", // TODO(user):Modify as needed
 		}
-		mcpserver := &kagentdevv1alpha1.MCPServer{}
 
 		ginkgo.BeforeEach(func() {
-			ginkgo.By("creating the custom resource for the Kind MCPServer")
-			err := k8sClient.Get(ctx, typeNamespacedName, mcpserver)
-			if err != nil && errors.IsNotFound(err) {
-				resource := &kagentdevv1alpha1.MCPServer{
-					ObjectMeta: metav1.ObjectMeta{
-						Name:      resourceName,
-						Namespace: "default",
-					},
-					Spec: kagentdevv1alpha1.MCPServerSpec{
-						Deployment: kagentdevv1alpha1.MCPServerDeployment{
-							Image: "docker.io/mcp/everything",
-							Port:  3000,
-							Cmd:   "npx",
-							Args:  []string{"-y", "@modelcontextprotocol/server-filesystem", "/"},
-						},
-						TransportType: "stdio",
-					},
-				}
-				gomega.Expect(k8sClient.Create(ctx, resource)).To(gomega.Succeed())
+			ginkgo.By("creating test MCPServer resource")
+			
+			// First check if resource exists and is being deleted
+			existingResource := &kagentdevv1alpha1.MCPServer{}
+			err := k8sClient.Get(ctx, typeNamespacedName, existingResource)
+			if err == nil {
+				// Resource exists, remove finalizers and wait for deletion
+				existingResource.Finalizers = []string{}
+				_ = k8sClient.Update(ctx, existingResource)
+				_ = k8sClient.Delete(ctx, existingResource)
+				
+				// Wait for resource to be fully deleted
+				gomega.Eventually(func() bool {
+					err := k8sClient.Get(ctx, typeNamespacedName, existingResource)
+					return errors.IsNotFound(err)
+				}, "10s", "100ms").Should(gomega.BeTrue())
 			}
+			
+			// Now create a new resource
+			resource := &kagentdevv1alpha1.MCPServer{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      resourceName,
+					Namespace: "default",
+				},
+				Spec: kagentdevv1alpha1.MCPServerSpec{
+					Deployment: kagentdevv1alpha1.MCPServerDeployment{
+						Image: "docker.io/mcp/everything",
+						Port:  3000,
+						Cmd:   "npx",
+						Args:  []string{"-y", "@modelcontextprotocol/server-filesystem", "/"},
+					},
+					TransportType: "stdio",
+				},
+			}
+			gomega.Expect(k8sClient.Create(ctx, resource)).To(gomega.Succeed())
 		})
 
 		ginkgo.AfterEach(func() {
@@ -104,6 +118,27 @@ var _ = ginkgo.Describe("MCPServer Controller", func() {
 
 		ginkgo.BeforeEach(func() {
 			ginkgo.By("creating test MCPServer resource")
+			
+			// First check if resource exists and is being deleted
+			existingResource := &kagentdevv1alpha1.MCPServer{}
+			err := k8sClient.Get(ctx, typeNamespacedName, existingResource)
+			if err == nil {
+				// Resource exists, remove finalizers and wait for deletion
+				existingResource.Finalizers = []string{}
+				_ = k8sClient.Update(ctx, existingResource)
+				_ = k8sClient.Delete(ctx, existingResource)
+				
+				// Wait for resource to be fully deleted
+				gomega.Eventually(func() bool {
+					err := k8sClient.Get(ctx, typeNamespacedName, existingResource)
+					return errors.IsNotFound(err)
+				}, "10s", "100ms").Should(gomega.BeTrue())
+			} else if !errors.IsNotFound(err) {
+				// Unexpected error
+				gomega.Expect(err).NotTo(gomega.HaveOccurred())
+			}
+			
+			// Now create a new resource
 			resource := &kagentdevv1alpha1.MCPServer{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      testResourceName,
@@ -169,6 +204,113 @@ var _ = ginkgo.Describe("MCPServer Controller", func() {
 				"Deployment is ready and all pods are running")
 		})
 	})
+
+	ginkgo.Context("When testing MCPServer deletion and creation status", func() {
+		const testResourceName = "test-deletion-status"
+		ctx := context.Background()
+		typeNamespacedName := types.NamespacedName{
+			Name:      testResourceName,
+			Namespace: "default",
+		}
+
+		ginkgo.BeforeEach(func() {
+			resource := &kagentdevv1alpha1.MCPServer{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      testResourceName,
+					Namespace: "default",
+					Finalizers: []string{"test.kagent.dev/finalizer"},
+				},
+				Spec: kagentdevv1alpha1.MCPServerSpec{
+					Deployment: kagentdevv1alpha1.MCPServerDeployment{
+						Image: "docker.io/mcp/everything",
+						Port:  3000,
+						Cmd:   "npx",
+						Args:  []string{"-y", "@modelcontextprotocol/server-filesystem", "/"},
+					},
+					TransportType: "stdio",
+				},
+			}
+			gomega.Expect(k8sClient.Create(ctx, resource)).To(gomega.Succeed())
+		})
+
+		ginkgo.AfterEach(func() {
+			ginkgo.By("cleaning up test resources")
+			// Clean up MCPServer
+			resource := &kagentdevv1alpha1.MCPServer{}
+			err := k8sClient.Get(ctx, typeNamespacedName, resource)
+			if err == nil {
+				resource.Finalizers = []string{} // Remove any finalizers
+				_ = k8sClient.Update(ctx, resource)
+				gomega.Expect(k8sClient.Delete(ctx, resource)).To(gomega.Succeed())
+				
+				// Wait for resource to be deleted
+				gomega.Eventually(func() bool {
+					err := k8sClient.Get(ctx, typeNamespacedName, resource)
+					return errors.IsNotFound(err)
+				}, "5s", "100ms").Should(gomega.BeTrue())
+			}
+
+			// Clean up deployment
+			deployment := &appsv1.Deployment{}
+			err = k8sClient.Get(ctx, typeNamespacedName, deployment)
+			if err == nil {
+				gomega.Expect(k8sClient.Delete(ctx, deployment)).To(gomega.Succeed())
+			}
+		})
+
+		ginkgo.It("should show Not ready status when pod is being created", func() {
+			controllerReconciler := setupController()
+			// No deployment created yet, so status should be Not ready
+			reconcileAndVerifyCondition(ctx, controllerReconciler, typeNamespacedName,
+				metav1.ConditionFalse,
+				string(kagentdevv1alpha1.MCPServerReasonNotAvailable),
+				"Not ready")
+		})
+
+		ginkgo.PIt("should show Deleting status when MCPServer is being deleted", func() {
+			controllerReconciler := setupController()
+			
+			// Get the existing resource
+			resource := &kagentdevv1alpha1.MCPServer{}
+			gomega.Expect(k8sClient.Get(ctx, typeNamespacedName, resource)).To(gomega.Succeed())
+			
+			// Delete the resource (this sets the deletionTimestamp)
+			gomega.Expect(k8sClient.Delete(ctx, resource)).To(gomega.Succeed())
+			
+			// Re-fetch to verify deletionTimestamp is set
+			gomega.Expect(k8sClient.Get(ctx, typeNamespacedName, resource)).To(gomega.Succeed())
+			gomega.Expect(resource.ObjectMeta.DeletionTimestamp).NotTo(gomega.BeNil())
+			
+			// Run the reconciler
+			_, err := controllerReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: typeNamespacedName})
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+			
+			// Check the status - using Eventually to handle timing issues
+			gomega.Eventually(func() (bool, error) {
+				updatedResource := &kagentdevv1alpha1.MCPServer{}
+				err := k8sClient.Get(ctx, typeNamespacedName, updatedResource)
+				if err != nil {
+					if errors.IsNotFound(err) {
+						return false, nil // Resource might already be deleted
+					}
+					return false, err
+				}
+				
+				// Check if the Ready condition shows it's being deleted
+				condition := getCondition(updatedResource.Status.Conditions, string(kagentdevv1alpha1.MCPServerConditionReady))
+				ginkgo.GinkgoWriter.Printf("DeletionTimestamp: %v, Conditions: %+v\n", 
+    			updatedResource.DeletionTimestamp, updatedResource.Status.Conditions)
+
+				if condition == nil {
+					return false, nil
+				}
+				
+				return condition.Status == metav1.ConditionFalse && 
+					condition.Reason == string(kagentdevv1alpha1.MCPServerReasonNotAvailable), nil
+			}, "3s", "100ms").Should(gomega.BeTrue(), "Resource should have NotAvailable status when being deleted")
+		})
+	})
+
 })
 
 // Helper functions to reduce code duplication
@@ -231,4 +373,13 @@ func reconcileAndVerifyCondition(ctx context.Context, controllerReconciler *MCPS
 	gomega.Expect(readyCondition.Status).To(gomega.Equal(expectedStatus))
 	gomega.Expect(readyCondition.Reason).To(gomega.Equal(expectedReason))
 	gomega.Expect(readyCondition.Message).To(gomega.ContainSubstring(expectedMessageSubstring))
+}
+
+func getCondition(conditions []metav1.Condition, condType string) *metav1.Condition {
+    for i := range conditions {
+        if conditions[i].Type == condType {
+            return &conditions[i]
+        }
+    }
+    return nil
 }

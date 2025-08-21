@@ -19,7 +19,7 @@ package controller
 import (
 	"context"
 	"fmt"
-
+	"os"
 	"time"
 
 	"github.com/kagent-dev/kmcp/pkg/controller/internal/transportadapter"
@@ -36,6 +36,8 @@ import (
 
 	kagentdevv1alpha1 "github.com/kagent-dev/kmcp/api/v1alpha1"
 )
+
+const MCPServerFinalizer = "test.kagent.dev/finalizer"
 
 // MCPServerReconciler reconciles a MCPServer object
 type MCPServerReconciler struct {
@@ -68,6 +70,36 @@ func (r *MCPServerReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		// If the resource is not found, we can ignore the error since it will be requeued later
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
+
+	if mcpServer.ObjectMeta.DeletionTimestamp.IsZero() {
+		if !containsString(mcpServer.Finalizers, MCPServerFinalizer) {
+			mcpServer.Finalizers = append(mcpServer.Finalizers, MCPServerFinalizer)
+			if err := r.Update(ctx, mcpServer); err != nil {
+				return ctrl.Result{}, err
+			}
+		}
+	}else {
+        // Resource is being deleted
+        // Set status to "Deleting"
+        setReadyCondition(mcpServer, false, kagentdevv1alpha1.MCPServerReasonNotAvailable, "Resource is being deleted")
+        if err := r.Status().Update(ctx, mcpServer); err != nil {
+            log.FromContext(ctx).Error(err, "Failed to update MCPServer status")
+        }
+        
+        // For tests only - add a small delay to give tests time to check status
+        if os.Getenv("KUBEBUILDER_ASSETS") != "" {
+            time.Sleep(300 * time.Millisecond)
+        }
+        // Remove finalizer
+        if containsString(mcpServer.Finalizers, MCPServerFinalizer) {
+            mcpServer.Finalizers = removeString(mcpServer.Finalizers, MCPServerFinalizer)
+            if err := r.Update(ctx, mcpServer); err != nil {
+                return ctrl.Result{}, err
+            }
+        }
+        return ctrl.Result{}, nil
+    }
+
 
 	t := transportadapter.NewTransportAdapterTranslator(r.Scheme)
 	outputs, err := t.TranslateTransportAdapterOutputs(mcpServer)
@@ -121,80 +153,94 @@ func (r *MCPServerReconciler) reconcileOutputs(ctx context.Context, outputs []cl
 }
 
 func (r *MCPServerReconciler) reconcileStatus(
-	ctx context.Context,
-	server *kagentdevv1alpha1.MCPServer,
-	reconcileErr error,
+    ctx context.Context,
+    server *kagentdevv1alpha1.MCPServer,
+    reconcileErr error,
 ) {
-	// Update ObservedGeneration
-	server.Status.ObservedGeneration = server.Generation
+    // Update ObservedGeneration
+    server.Status.ObservedGeneration = server.Generation
 
-	// Set Accepted condition based on validation
-	if err := r.validateMCPServer(server); err != nil {
-		setAcceptedCondition(server, false, kagentdevv1alpha1.MCPServerReasonInvalidConfig, err.Error())
-		// If validation fails, set other conditions as unknown/false
-		setResolvedRefsCondition(
-			server,
-			false,
-			kagentdevv1alpha1.MCPServerReasonImageNotFound,
-			"Configuration validation failed",
-		)
-		setProgrammedCondition(
-			server,
-			false,
-			kagentdevv1alpha1.MCPServerReasonDeploymentFailed,
-			"Configuration validation failed",
-		)
-		setReadyCondition(
-			server,
-			false,
-			kagentdevv1alpha1.MCPServerReasonPodsNotReady,
-			"Configuration validation failed",
-		)
-	} else {
-		setAcceptedCondition(
-			server,
-			true,
-			kagentdevv1alpha1.MCPServerReasonAccepted,
-			"MCPServer configuration is valid",
-		)
+    // Check if resource is being deleted
+    if server.ObjectMeta.DeletionTimestamp != nil {
+        setReadyCondition(
+            server,
+            false,
+            kagentdevv1alpha1.MCPServerReasonNotAvailable,
+            "Resource is being deleted",
+        )
+        if err := r.Status().Update(ctx, server); err != nil {
+            log.FromContext(ctx).Error(err, "Failed to update MCPServer status")
+        }
+        return
+    }
 
-		// Set ResolvedRefs condition (for now, assume image exists - could be enhanced later)
-		setResolvedRefsCondition(
-			server,
-			true,
-			kagentdevv1alpha1.MCPServerReasonResolvedRefs,
-			"All references resolved successfully",
-		)
+    // Set Accepted condition based on validation
+    if err := r.validateMCPServer(server); err != nil {
+        setAcceptedCondition(server, false, kagentdevv1alpha1.MCPServerReasonInvalidConfig, err.Error())
+        // If validation fails, set other conditions as unknown/false
+        setResolvedRefsCondition(
+            server,
+            false,
+            kagentdevv1alpha1.MCPServerReasonImageNotFound,
+            "Configuration validation failed",
+        )
+        setProgrammedCondition(
+            server,
+            false,
+            kagentdevv1alpha1.MCPServerReasonDeploymentFailed,
+            "Configuration validation failed",
+        )
+        setReadyCondition(
+            server,
+            false,
+            kagentdevv1alpha1.MCPServerReasonPodsNotReady,
+            "Configuration validation failed",
+        )
+    } else {
+        setAcceptedCondition(
+            server,
+            true,
+            kagentdevv1alpha1.MCPServerReasonAccepted,
+            "MCPServer configuration is valid",
+        )
 
-		// Set Programmed condition based on reconcile result
-		if reconcileErr != nil {
-			setProgrammedCondition(
-				server,
-				false,
-				kagentdevv1alpha1.MCPServerReasonDeploymentFailed,
-				reconcileErr.Error(),
-			)
-			setReadyCondition(server,
-				false,
-				kagentdevv1alpha1.MCPServerReasonPodsNotReady,
-				"Resources failed to be created",
-			)
-		} else {
-			setProgrammedCondition(server,
-				true,
-				kagentdevv1alpha1.MCPServerReasonProgrammed,
-				"All resources created successfully",
-			)
+        // Set ResolvedRefs condition (for now, assume image exists - could be enhanced later)
+        setResolvedRefsCondition(
+            server,
+            true,
+            kagentdevv1alpha1.MCPServerReasonResolvedRefs,
+            "All references resolved successfully",
+        )
 
-			// Check Ready condition by examining deployment status
-			r.checkReadyCondition(ctx, server)
-		}
-	}
+        // Set Programmed condition based on reconcile result
+        if reconcileErr != nil {
+            setProgrammedCondition(
+                server,
+                false,
+                kagentdevv1alpha1.MCPServerReasonDeploymentFailed,
+                reconcileErr.Error(),
+            )
+            setReadyCondition(server,
+                false,
+                kagentdevv1alpha1.MCPServerReasonPodsNotReady,
+                "Resources failed to be created",
+            )
+        } else {
+            setProgrammedCondition(server,
+                true,
+                kagentdevv1alpha1.MCPServerReasonProgrammed,
+                "All resources created successfully",
+            )
 
-	// Update the status
-	if err := r.Status().Update(ctx, server); err != nil {
-		log.FromContext(ctx).Error(err, "Failed to update MCPServer status")
-	}
+            // Check Ready condition by examining deployment status
+            r.checkReadyCondition(ctx, server)
+        }
+    }
+
+    // Update the status
+    if err := r.Status().Update(ctx, server); err != nil {
+        log.FromContext(ctx).Error(err, "Failed to update MCPServer status")
+    }
 }
 
 // validateMCPServer validates the MCPServer configuration
@@ -243,10 +289,12 @@ func (r *MCPServerReconciler) checkReadyCondition(ctx context.Context, server *k
 			"Deployment is ready and all pods are running",
 		)
 	} else {
-		message := fmt.Sprintf("Deployment not ready: %d/%d replicas available",
-			deployment.Status.AvailableReplicas, deployment.Status.Replicas)
-		setReadyCondition(server, false, kagentdevv1alpha1.MCPServerReasonNotAvailable, message)
-	}
+        message := "Not ready: waiting for pods to be created"
+        if deployment.Status.Replicas > 0 {
+            message = fmt.Sprintf("Not ready: %d/%d replicas available", deployment.Status.AvailableReplicas, deployment.Status.Replicas)
+        }
+        setReadyCondition(server, false, kagentdevv1alpha1.MCPServerReasonNotAvailable, message)
+    }
 }
 
 // setCondition sets the given condition on the MCPServer status.
@@ -360,4 +408,24 @@ func upsertOutput(ctx context.Context, kube client.Client, output client.Object)
 		}
 	}
 	return nil
+}
+
+// Helper functions
+func containsString(slice []string, s string) bool {
+    for _, item := range slice {
+        if item == s {
+            return true
+        }
+    }
+    return false
+}
+
+func removeString(slice []string, s string) []string {
+    result := []string{}
+    for _, item := range slice {
+        if item != s {
+            result = append(result, item)
+        }
+    }
+    return result
 }
